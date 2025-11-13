@@ -1,0 +1,362 @@
+= Auth0
+
+This guide explains how to configure Apache Fineract to use https://auth0.com[Auth0] as an external OpenID Connect (OIDC) authentication provider.
+
+Auth0 is a flexible, enterprise-grade authentication and authorization platform that provides a comprehensive identity solution with features like single sign-on, multi-factor authentication, and social login integrations.
+
+== Prerequisites
+
+* An Auth0 account (you can sign up for a free account at https://auth0.com[auth0.com])
+* Fineract installed and ready to configure
+* Users must exist in the Fineract database with usernames matching the Auth0 user identifiers
+
+== Enable OAuth2 Mode in Fineract
+
+First, you need to enable OAuth2 authentication in Fineract and disable basic authentication.
+
+You can do this in one of two ways:
+
+. Use environment variables (recommended for Docker Compose deployments):
++
+[source,bash]
+----
+FINERACT_SECURITY_BASICAUTH_ENABLED=false
+FINERACT_SECURITY_OAUTH_ENABLED=true
+FINERACT_SERVER_OAUTH_RESOURCE_URL=https://YOUR_AUTH0_DOMAIN
+----
+
+. Use JVM parameters (recommended for Spring Boot JAR deployments):
++
+[source,bash]
+----
+java -Dfineract.security.basicauth.enabled=false \
+     -Dfineract.security.oauth2.enabled=true \
+     -Dspring.security.oauth2.resourceserver.jwt.issuer-uri=https://YOUR_AUTH0_DOMAIN/ \
+     -jar fineract-provider.jar
+----
+
+Replace `YOUR_AUTH0_DOMAIN` with your actual Auth0 domain (e.g., `dev-abc12345.us.auth0.com`).
+
+== Set up Auth0 Application
+
+=== Step 1: Create an Application
+
+. Log in to your Auth0 dashboard at https://manage.auth0.com
+. Navigate to *Applications* > *Applications* in the left sidebar
+. Click *Create Application*
+. Enter a name for your application (e.g., "Fineract API")
+. Select *Machine to Machine Applications* or *Regular Web Applications* depending on your use case:
+  - Choose *Machine to Machine* for backend services and API integrations
+  - Choose *Regular Web Applications* for web applications with user login
+. Click *Create*
+
+=== Step 2: Configure Application Settings
+
+. In your application's *Settings* tab, configure the following:
+
+**Application URIs:**
+
+* *Allowed Callback URLs*: Add your application's callback URL (e.g., `http://localhost:8080/callback` or your production URL)
+* *Allowed Logout URLs*: Add your logout redirect URL (e.g., `http://localhost:8080/logout`)
+* *Allowed Web Origins*: Add your application's origin (e.g., `http://localhost:8080`)
+
+**Token Settings:**
+
+* Scroll down to *Advanced Settings* > *OAuth*
+* Set *JsonWebToken Signature Algorithm* to `RS256` (default)
+* Ensure *OIDC Conformant* is enabled
+
+. Save your changes
+
+=== Step 3: Note Your Application Credentials
+
+In the application's *Settings* tab, take note of:
+
+* *Domain* (e.g., `dev-abc12345.us.auth0.com`)
+* *Client ID*
+* *Client Secret* (if using Machine to Machine)
+
+You'll need these values to configure your client application and Fineract.
+
+== Configure Custom Claims for Fineract
+
+Fineract requires specific JWT claims to function properly, particularly the tenant information and username in the `sub` claim.
+
+=== Step 1: Create an Action for Custom Claims
+
+Auth0 Actions allow you to customize the authentication flow and add custom claims to tokens.
+
+. In the Auth0 dashboard, navigate to *Actions* > *Library*
+. Click *Build Custom*
+. Enter a name: `Add Fineract Claims`
+. Leave the trigger as *Login / Post Login*
+. Click *Create*
+
+=== Step 2: Add the Action Code
+
+Replace the default code with the following:
+
+[source,javascript]
+----
+/**
+* Handler that will be called during the execution of a PostLogin flow.
+*
+* @param {Event} event - Details about the user and the context in which they are logging in.
+* @param {PostLoginAPI} api - Interface whose methods can be used to change the behavior of the login.
+*/
+exports.onExecutePostLogin = async (event, api) => {
+  const namespace = 'https://fineract.apache.org';
+
+  // Add tenant claim - default to 'default' if not set in user metadata
+  const tenant = event.user.app_metadata?.tenant || 'default';
+  api.accessToken.setCustomClaim(`${namespace}/tenant`, tenant);
+
+  // Optionally add tenant to ID token as well
+  api.idToken.setCustomClaim(`${namespace}/tenant`, tenant);
+
+  // Ensure username is in sub claim (Auth0 uses user_id by default)
+  // If you want to use email or another field as username, set it here
+  if (event.user.username) {
+    api.accessToken.setCustomClaim('sub', event.user.username);
+    api.idToken.setCustomClaim('sub', event.user.username);
+  } else if (event.user.email) {
+    // Fallback to email if username is not set
+    api.accessToken.setCustomClaim('sub', event.user.email);
+    api.idToken.setCustomClaim('sub', event.user.email);
+  }
+
+  // Add roles if needed (optional)
+  if (event.authorization?.roles) {
+    api.accessToken.setCustomClaim(`${namespace}/roles`, event.authorization.roles);
+  }
+};
+----
+
+. Click *Deploy*
+
+=== Step 3: Add the Action to the Login Flow
+
+. Navigate to *Actions* > *Flows*
+. Click on *Login*
+. Drag and drop your *Add Fineract Claims* action from the right panel into the flow (between *Start* and *Complete*)
+. Click *Apply*
+
+== Create and Configure Users
+
+=== Step 1: Create Users in Auth0
+
+. Navigate to *User Management* > *Users* in the Auth0 dashboard
+. Click *Create User*
+. Enter the user details:
+  - *Email*: The user's email address
+  - *Password*: Set a password (or let Auth0 send a password reset email)
+  - *Username*: (Optional) Set a username if you want to use usernames instead of emails
+. Click *Create*
+
+=== Step 2: Set User Metadata for Tenant
+
+For each user, you need to specify which Fineract tenant they belong to:
+
+. Click on the user you just created
+. Navigate to the *app_metadata* section
+. Click the pencil icon to edit
+. Add the tenant information:
++
+[source,json]
+----
+{
+  "tenant": "default"
+}
+----
++
+Replace `"default"` with the appropriate tenant ID from your Fineract installation.
+
+. Click *Save*
+
+=== Step 3: Create Matching Users in Fineract
+
+IMPORTANT: Users must exist in the Fineract database with usernames that match the Auth0 identifier (username or email).
+
+You need to create users in Fineract that correspond to your Auth0 users:
+
+. Use the Fineract admin interface or API to create users
+. Ensure the username matches the identifier used in the Auth0 `sub` claim
+. The password set in Fineract won't be used for authentication (Auth0 handles that), but it's still required for user creation
+
+Example API call to create a user in Fineract:
+
+[source,bash]
+----
+curl -X POST 'https://localhost:8443/fineract-provider/api/v1/users' \
+  --header 'Content-Type: application/json' \
+  --header 'Fineract-Platform-TenantId: default' \
+  --header 'Authorization: Basic <admin-credentials>' \
+  --data '{
+    "username": "john.doe@example.com",
+    "firstname": "John",
+    "lastname": "Doe",
+    "email": "john.doe@example.com",
+    "officeId": 1,
+    "roles": [1],
+    "sendPasswordToEmail": false,
+    "password": "P@ssw0rd",
+    "repeatPassword": "P@ssw0rd"
+  }'
+----
+
+== Configure API Access (Machine to Machine)
+
+If you're building a backend service that needs to access the Fineract API:
+
+. In Auth0, go to *Applications* > *APIs*
+. Click *Create API*
+. Enter:
+  - *Name*: Fineract API
+  - *Identifier*: `https://your-fineract-domain/fineract-provider/api/v1` (or any unique identifier)
+  - *Signing Algorithm*: RS256
+. Click *Create*
+. In the *Machine to Machine Applications* tab, authorize your application to access this API
+
+== Testing the Integration
+
+=== Step 1: Obtain an Access Token
+
+You can obtain an access token from Auth0 using various OAuth2 flows. Here are examples for different scenarios:
+
+==== Using Resource Owner Password Grant (Testing Only)
+
+WARNING: This flow should only be used for testing. In production, use Authorization Code flow with PKCE or Client Credentials flow.
+
+First, enable the Password grant in Auth0:
+
+. Go to your Application's *Settings*
+. Scroll to *Advanced Settings* > *Grant Types*
+. Enable *Password*
+. Save changes
+
+Then request a token:
+
+[source,bash]
+----
+curl --request POST \
+  'https://YOUR_AUTH0_DOMAIN/oauth/token' \
+  --header 'Content-Type: application/json' \
+  --data '{
+    "grant_type": "password",
+    "username": "john.doe@example.com",
+    "password": "user-password",
+    "client_id": "YOUR_CLIENT_ID",
+    "client_secret": "YOUR_CLIENT_SECRET",
+    "audience": "https://your-fineract-domain/fineract-provider/api/v1",
+    "scope": "openid profile email"
+  }'
+----
+
+==== Using Client Credentials Grant (Machine to Machine)
+
+[source,bash]
+----
+curl --request POST \
+  'https://YOUR_AUTH0_DOMAIN/oauth/token' \
+  --header 'Content-Type: application/json' \
+  --data '{
+    "grant_type": "client_credentials",
+    "client_id": "YOUR_CLIENT_ID",
+    "client_secret": "YOUR_CLIENT_SECRET",
+    "audience": "https://your-fineract-domain/fineract-provider/api/v1"
+  }'
+----
+
+==== Using Authorization Code Flow (Web Applications)
+
+For web applications, implement the Authorization Code flow with PKCE. Refer to https://auth0.com/docs/get-started/authentication-and-authorization-flow/authorization-code-flow[Auth0's Authorization Code Flow documentation] for detailed implementation steps.
+
+=== Step 2: Verify the Token
+
+You can decode and verify the JWT token at https://jwt.io to ensure it contains the required claims:
+
+* `sub`: Should contain the username or email matching the Fineract user
+* `https://fineract.apache.org/tenant`: Should contain the tenant ID (e.g., "default")
+* `iss`: Should be your Auth0 domain
+* `aud`: Should match your API identifier
+
+=== Step 3: Call Fineract APIs
+
+Use the access token to call Fineract APIs:
+
+[source,bash]
+----
+curl --insecure \
+  'https://localhost:8443/fineract-provider/api/v1/offices' \
+  --header 'Fineract-Platform-TenantId: default' \
+  --header 'Authorization: Bearer YOUR_ACCESS_TOKEN'
+----
+
+Replace `YOUR_ACCESS_TOKEN` with the `access_token` value from the token response.
+
+If everything is configured correctly, you should receive a successful response with the list of offices.
+
+== Troubleshooting
+
+=== Common Issues
+
+**401 Unauthorized Error**
+
+* Verify the token is not expired
+* Check that the `sub` claim in the JWT matches a username in Fineract's database
+* Ensure the user belongs to the correct tenant
+* Verify that `FINERACT_SERVER_OAUTH_RESOURCE_URL` is set to your Auth0 domain
+
+**403 Forbidden Error**
+
+* Verify the user has the necessary roles and permissions in Fineract
+* Check that the tenant ID in the JWT matches the `Fineract-Platform-TenantId` header
+
+**Missing Tenant Claim**
+
+* Ensure the Action is deployed and added to the Login flow
+* Verify the `app_metadata` contains the tenant information for the user
+* Check that the Action code is setting the custom claim correctly
+
+**Invalid Signature Error**
+
+* Verify the issuer URI is set correctly in Fineract configuration
+* Ensure your Auth0 domain is accessible from the Fineract server
+* Check that the JWT signing algorithm is RS256
+
+=== Enable Debug Logging
+
+To troubleshoot authentication issues, you can enable debug logging in Fineract:
+
+[source,bash]
+----
+logging.level.org.springframework.security=DEBUG
+logging.level.org.apache.fineract.infrastructure.security=DEBUG
+----
+
+Add these properties to your `application.properties` or pass them as JVM arguments.
+
+== Security Best Practices
+
+. *Use HTTPS*: Always use HTTPS in production for both Auth0 and Fineract endpoints
+. *Secure Token Storage*: Store access tokens securely on the client side (e.g., httpOnly cookies, secure storage)
+. *Token Expiration*: Configure appropriate token expiration times in Auth0
+. *Refresh Tokens*: Implement refresh token rotation for long-lived sessions
+. *Scope Restrictions*: Limit the scopes requested by client applications to the minimum necessary
+. *Enable MFA*: Consider enabling multi-factor authentication in Auth0 for additional security
+. *Monitor Access*: Use Auth0's monitoring and logging features to track authentication attempts
+. *Regular Audits*: Regularly review user access and permissions in both Auth0 and Fineract
+
+== Additional Resources
+
+* https://auth0.com/docs[Auth0 Documentation]
+* https://auth0.com/docs/secure/tokens/json-web-tokens[JWT Documentation]
+* https://auth0.com/docs/get-started/authentication-and-authorization-flow[OAuth 2.0 Flows]
+* https://auth0.com/docs/customize/actions[Auth0 Actions]
+* https://fineract.apache.org/docs/[Apache Fineract Documentation]
+
+== Conclusion
+
+You have now successfully configured Apache Fineract to use Auth0 as an external authentication provider. This integration provides enterprise-grade authentication capabilities while maintaining Fineract's multi-tenant architecture and security model.
+
+For production deployments, ensure you follow security best practices, properly configure token expiration, implement appropriate error handling, and regularly monitor your authentication logs.
